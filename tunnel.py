@@ -151,7 +151,11 @@ def start_tunnel():
 def tunnel_status():
     cfg = load_config()
     if not cfg:
-        log('[!] No tunnel configuration found.')
+        url_file = CONFIG_DIR / 'current_url.txt'
+        if url_file.exists():
+            log(f'  Temp tunnel URL (last seen): {url_file.read_text().strip()}')
+        else:
+            log('[!] No tunnel configuration found.')
         return
     hostname = cfg.get('hostname', '?')
     tunnel_name = cfg['tunnel_name']
@@ -210,6 +214,20 @@ def adhoc_tunnel(port):
                     log('║  For permanent: python tunnel.py setup  ║')
                     log('╚══════════════════════════════════════════╝')
                     log('')
+
+                    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+                    (CONFIG_DIR / 'current_url.txt').write_text(found_url)
+                    try:
+                        import notify
+                        notify.send_email(
+                            'PlainCam camera is back online',
+                            f'New temporary URL: {found_url}\n\n'
+                            'This changes every time the tunnel restarts '
+                            '(e.g. after a power cut). Disabled by default — '
+                            'configure with `python notify.py setup`.'
+                        )
+                    except Exception as e:
+                        log(f'[!] Notify failed: {e}')
             else:
                 print(f'  {decoded}')
     except KeyboardInterrupt:

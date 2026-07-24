@@ -15,7 +15,123 @@ from socketserver import ThreadingMixIn
 
 HERE = Path(__file__).parent
 HLS_DIR = Path('/tmp/plaincam_hls')
+TALK_DIR = Path(tempfile.gettempdir()) / 'plaincam_talk'
+MAX_TALK_BYTES = 5 * 1024 * 1024  # generous for a <=15s voice clip
 QR_API = 'https://api.qrserver.com/v1/create-qr-code/?size=200x200&data='
+
+
+# ── PWA assets ──
+
+ICON_SVG = '''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192">
+<rect width="192" height="192" rx="32" fill="#111111"/>
+<rect x="66" y="46" width="60" height="20" rx="6" fill="#4fc3f7"/>
+<circle cx="96" cy="102" r="46" fill="#4fc3f7"/>
+<circle cx="96" cy="102" r="28" fill="#111111"/>
+</svg>'''
+
+MANIFEST_JSON = json.dumps({
+    'name': 'PlainCam',
+    'short_name': 'PlainCam',
+    'start_url': '/',
+    'display': 'standalone',
+    'background_color': '#111111',
+    'theme_color': '#111111',
+    'icons': [{'src': '/icon.svg', 'sizes': 'any', 'type': 'image/svg+xml', 'purpose': 'any maskable'}],
+})
+
+SERVICE_WORKER_JS = '''const CACHE = "plaincam-v1";
+const SHELL = ["/manifest.json", "/icon.svg"];
+
+self.addEventListener("install", (e) => {
+  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)));
+  self.skipWaiting();
+});
+
+self.addEventListener("activate", (e) => {
+  self.clients.claim();
+});
+
+const LIVE_PATHS = new Set(["/stream", "/snapshot", "/health", "/config", "/motion", "/talk"]);
+
+self.addEventListener("fetch", (e) => {
+  const url = new URL(e.request.url);
+  if (LIVE_PATHS.has(url.pathname) || url.pathname.startsWith("/hls/")) {
+    return; // never intercept live data
+  }
+  e.respondWith(caches.match(e.request).then((cached) => cached || fetch(e.request)));
+});'''
+
+PWA_HEAD = ('<link rel="manifest" href="/manifest.json">\n'
+            '<meta name="theme-color" content="#111111">\n'
+            '<link rel="icon" href="/icon.svg" type="image/svg+xml">\n'
+            '<link rel="apple-touch-icon" href="/icon.svg">\n'
+            '<script>if("serviceWorker" in navigator){navigator.serviceWorker.register("/sw.js");}</script>')
+
+
+# ── Push-to-talk UI ──
+
+TALK_CSS = ('.talk-btn{margin-top:4px;padding:14px 28px;border-radius:999px;border:none;'
+            'background:#4fc3f7;color:#111;font-size:15px;font-weight:600;cursor:pointer;'
+            'user-select:none;touch-action:none}\n'
+            '.talk-btn.active{background:#f44336;color:#fff}\n'
+            '.talk-status{font-size:12px;color:#aaa;min-height:16px;margin-top:4px}')
+
+TALK_HTML = ('<button id="talk" class="talk-btn">\U0001F3A4 Hold to Talk</button>\n'
+             '<div id="talkStatus" class="talk-status"></div>')
+
+TALK_SCRIPT = '''(function(){
+  var btn = document.getElementById("talk");
+  var status = document.getElementById("talkStatus");
+  if (!btn) return;
+  if (!navigator.mediaDevices || !window.MediaRecorder) {
+    btn.disabled = true;
+    status.textContent = "Mic not supported in this browser";
+    return;
+  }
+  var recorder, chunks, stream, maxTimer;
+
+  function start(e) {
+    e.preventDefault();
+    if (recorder && recorder.state === "recording") return;
+    navigator.mediaDevices.getUserMedia({audio: true}).then(function(s) {
+      stream = s;
+      chunks = [];
+      recorder = new MediaRecorder(stream);
+      recorder.ondataavailable = function(ev) { chunks.push(ev.data); };
+      recorder.onstop = send;
+      recorder.start();
+      btn.classList.add("active");
+      status.textContent = "Recording...";
+      maxTimer = setTimeout(stop, 15000);
+    }).catch(function() {
+      status.textContent = "Mic access denied";
+    });
+  }
+
+  function stop() {
+    clearTimeout(maxTimer);
+    if (recorder && recorder.state !== "inactive") recorder.stop();
+    if (stream) stream.getTracks().forEach(function(t){ t.stop(); });
+    btn.classList.remove("active");
+  }
+
+  function send() {
+    if (!chunks.length) return;
+    status.textContent = "Sending...";
+    var blob = new Blob(chunks, {type: recorder.mimeType || "audio/webm"});
+    fetch("/talk", {method: "POST", headers: {"Content-Type": blob.type}, body: blob})
+      .then(function(r) { return r.json(); })
+      .then(function(d) { status.textContent = d.status === "ok" ? "Sent" : ("Error: " + (d.error || "")); })
+      .catch(function() { status.textContent = "Failed to send"; });
+    setTimeout(function(){ status.textContent = ""; }, 2000);
+  }
+
+  btn.addEventListener("mousedown", start);
+  btn.addEventListener("touchstart", start);
+  btn.addEventListener("mouseup", stop);
+  btn.addEventListener("touchend", stop);
+  btn.addEventListener("mouseleave", function(){ if (recorder && recorder.state === "recording") stop(); });
+})();'''
 
 
 # ── Config ──
@@ -419,8 +535,24 @@ class StreamHandler(BaseHTTPRequestHandler):
             self._send_config()
         elif path == '/motion':
             self._send_motion()
+        elif path == '/manifest.json':
+            self._send_manifest()
+        elif path == '/sw.js':
+            self._send_sw()
+        elif path == '/icon.svg':
+            self._send_icon()
         elif path.startswith('/hls/') and self.hls_capture:
             self._serve_hls(path)
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        if self.auth_enabled and not self._check_auth():
+            return self._require_auth()
+
+        path = urlparse(self.path).path
+        if path == '/talk':
+            self._handle_talk()
         else:
             self.send_error(404)
 
@@ -439,6 +571,7 @@ class StreamHandler(BaseHTTPRequestHandler):
 <head>
 <title>PlainCam</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
+{PWA_HEAD}
 <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
 <style>
 *{{margin:0;padding:0;box-sizing:border-box}}
@@ -453,6 +586,7 @@ a{{color:#4fc3f7}}
 .tools{{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;font-size:12px}}
 .tools a{{background:#222;padding:4px 10px;border-radius:4px;text-decoration:none}}
 .tools a:hover{{background:#333}}
+{TALK_CSS}
 </style>
 </head>
 <body>
@@ -468,6 +602,7 @@ a{{color:#4fc3f7}}
 <a href="/health">Health</a>
 <a href="/config">Config</a>
 </div>
+{TALK_HTML}
 <script>
 var v=document.getElementById('v');
 if (Hls.isSupported()) {{
@@ -478,6 +613,7 @@ if (Hls.isSupported()) {{
   v.src='/hls/stream.m3u8';
 }}
 </script>
+<script>{TALK_SCRIPT}</script>
 </body>
 </html>'''
         else:
@@ -486,6 +622,7 @@ if (Hls.isSupported()) {{
 <head>
 <title>PlainCam</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
+{PWA_HEAD}
 <style>
 *{{margin:0;padding:0;box-sizing:border-box}}
 body{{background:#111;color:#fff;font-family:-apple-system,sans-serif;display:flex;flex-direction:column;align-items:center;min-height:100vh;padding:12px}}
@@ -499,6 +636,7 @@ a{{color:#4fc3f7}}
 .tools{{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;font-size:12px}}
 .tools a{{background:#222;padding:4px 10px;border-radius:4px;text-decoration:none}}
 .tools a:hover{{background:#333}}
+{TALK_CSS}
 </style>
 </head>
 <body>
@@ -513,6 +651,8 @@ a{{color:#4fc3f7}}
 <a href="/health">Health</a>
 <a href="/config">Config</a>
 </div>
+{TALK_HTML}
+<script>{TALK_SCRIPT}</script>
 </body>
 </html>'''
         self.wfile.write(html.encode())
@@ -586,6 +726,8 @@ a{{color:#4fc3f7}}
                 cfg[section] = dict(self.config[section])
             if 'auth' in cfg:
                 cfg['auth']['password'] = '***'
+            if 'notify' in cfg and cfg['notify'].get('smtp_password'):
+                cfg['notify']['smtp_password'] = '***'
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Access-Control-Allow-Origin', '*')
@@ -599,6 +741,73 @@ a{{color:#4fc3f7}}
         self.send_header('Access-Control-Allow-Origin', '*')
         self.end_headers()
         self.wfile.write(json.dumps({'motion_events': count}).encode())
+
+    def _send_manifest(self):
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/manifest+json')
+        self.end_headers()
+        self.wfile.write(MANIFEST_JSON.encode())
+
+    def _send_sw(self):
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/javascript')
+        self.send_header('Service-Worker-Allowed', '/')
+        self.end_headers()
+        self.wfile.write(SERVICE_WORKER_JS.encode())
+
+    def _send_icon(self):
+        self.send_response(200)
+        self.send_header('Content-Type', 'image/svg+xml')
+        self.send_header('Cache-Control', 'public, max-age=86400')
+        self.end_headers()
+        self.wfile.write(ICON_SVG.encode())
+
+    def _handle_talk(self):
+        if not shutil.which('termux-media-player'):
+            body = json.dumps({'error': 'termux-media-player not found (pkg install termux-api)'}).encode()
+            self.send_response(503)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        length = int(self.headers.get('Content-Length', 0) or 0)
+        if length <= 0 or length > MAX_TALK_BYTES:
+            self.send_error(400, 'Invalid or oversized audio clip')
+            return
+        data = self.rfile.read(length)
+
+        content_type = self.headers.get('Content-Type', '')
+        ext = '.ogg' if 'ogg' in content_type else '.webm'
+
+        TALK_DIR.mkdir(parents=True, exist_ok=True)
+        cutoff = time.time() - 600
+        for old in TALK_DIR.glob('talk_*'):
+            try:
+                if old.stat().st_mtime < cutoff:
+                    old.unlink()
+            except OSError:
+                pass
+
+        clip_path = TALK_DIR / f'talk_{int(time.time() * 1000)}{ext}'
+        clip_path.write_bytes(data)
+
+        try:
+            subprocess.run(['termux-media-player', 'play', str(clip_path)],
+                           timeout=5, capture_output=True)
+        except Exception as e:
+            body = json.dumps({'error': str(e)}).encode()
+            self.send_response(500)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Access-Control-Allow-Origin', '*')
+        self.end_headers()
+        self.wfile.write(json.dumps({'status': 'ok'}).encode())
 
     def _serve_hls(self, path):
         filename = path[len('/hls/'):]
