@@ -1,0 +1,67 @@
+# PlainCam configuration — copy to config.ini and edit.
+#
+#   cp config.ini.example config.ini
+#
+# config.ini is gitignored so local settings (and any password) stay off
+# GitHub. Email/SMTP settings are NOT here at all — they live in
+# ~/.config/plaincam/notify.ini, created by `python notify.py setup`.
+
+[server]
+port = 8080
+camera_id = 0
+mode = auto
+fps = 30
+bitrate = 1M
+resolution = 1920x1080
+
+[auth]
+# HTTP Basic auth on every endpoint. Leave disabled if the tunnel URL is your
+# only secret; enable it if you use a permanent (guessable) domain, and always
+# enable it alongside [talk].
+enabled = false
+username = admin
+# No default — the server refuses to start with auth on and this empty.
+password =
+
+[motion]
+enabled = false
+threshold = 25
+cooldown = 5
+# Seconds between frame comparisons. Each one spawns an ffmpeg process, so
+# lowering this heats the phone and drains the battery fast.
+interval = 2.0
+capture_dir = /sdcard/DCIM/PlainCam/motion
+
+[recording]
+enabled = false
+# continuous = record always; motion = record only while motion is happening
+# (requires [motion] enabled = true).
+mode = motion
+segment_duration = 300
+output_dir = /sdcard/DCIM/PlainCam/recordings
+# 0 = keep everything. Otherwise the oldest files are deleted beyond this many.
+max_segments = 0
+# In motion mode, stop recording after this many seconds without motion.
+motion_idle_stop = 30
+
+[audio]
+enabled = false
+bitrate = 128k
+
+[talk]
+# Push-to-talk plays audio through the phone's speaker. Anyone who can reach
+# the URL can use it, so keep it off unless [auth] is enabled.
+enabled = false
+
+[tunnel]
+# none = don't start a tunnel automatically at boot
+# temp = cloudflared quick tunnel, new *.trycloudflare.com URL every restart
+# permanent = the tunnel set up via `python tunnel.py setup` (needs a domain)
+# auto = permanent if configured, else temp if cloudflared is installed, else none
+mode = auto
+
+[health]
+# Battery/storage alerts. Requires email set up via `python notify.py setup`.
+battery_threshold = 15
+storage_threshold_mb = 500
+storage_path = /sdcard/DCIM/PlainCam

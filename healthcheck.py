@@ -84,9 +84,14 @@ def check():
             state['battery_alerted'] = False
             changed = True
 
-    storage_path = cfg.get('storage_path')
-    Path(storage_path).mkdir(parents=True, exist_ok=True)
-    free_mb = get_free_mb(storage_path)
+    # Check the nearest existing ancestor rather than creating directories as
+    # a side effect of a health check — the target may not exist until
+    # recording is enabled, and /sdcard may not be granted at all.
+    storage_path = Path(cfg.get('storage_path'))
+    probe = storage_path
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    free_mb = get_free_mb(probe)
     if free_mb is not None:
         threshold_mb = cfg.getint('storage_threshold_mb')
         low = free_mb < threshold_mb
@@ -109,7 +114,11 @@ def check():
 
 
 def main():
-    print(json.dumps(check(), indent=2, default=str))
+    # Runs on a loop from the watchdog — a failure here must never be fatal.
+    try:
+        print(json.dumps(check(), indent=2, default=str))
+    except Exception as e:
+        print(json.dumps({'error': str(e)}))
 
 
 if __name__ == '__main__':

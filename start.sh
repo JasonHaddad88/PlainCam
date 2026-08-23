@@ -14,6 +14,10 @@ NC='\033[0m'
 check_env() {
     local ok=true
     [ ! -f "$PREFIX/bin/python" ] && echo -e "${RED}[!] Python not installed${NC}" && ok=false
+    if [ ! -f "$DIR/config.ini" ] && [ -f "$DIR/config.ini.example" ]; then
+        cp "$DIR/config.ini.example" "$DIR/config.ini"
+        echo -e "${GREEN}[*] Created config.ini from config.ini.example${NC}"
+    fi
     if ! command -v termux-camera-photo &>/dev/null && \
        ! (command -v ffmpeg &>/dev/null && ffmpeg -hide_banner -devices 2>/dev/null | grep -q android_camera); then
         echo -e "${YELLOW}[!] No camera source found${NC} (pkg install ffmpeg or termux-api)"

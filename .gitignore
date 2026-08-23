@@ -6,3 +6,7 @@ __pycache__/
 venv/
 .env
 *.log
+
+# Local settings — may contain an auth password. Ship config.ini.example
+# instead. SMTP credentials live in ~/.config/plaincam/notify.ini.
+config.ini

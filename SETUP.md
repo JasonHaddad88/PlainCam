@@ -144,7 +144,7 @@ Find the IP via `bash start.sh` (shown at the top of the menu) or Android's WiFi
 
 | URL | What it shows |
 |---|---|
-| `/` | Full viewer page (QR code, stream, status, Hold-to-Talk button) |
+| `/` | Full viewer page (stream, copyable URL, status, Hold-to-Talk if enabled) |
 | `/stream` | Raw MJPEG stream (embeddable) |
 | `/snapshot` | One still frame |
 | `/health` | JSON status — mode, FPS, uptime |

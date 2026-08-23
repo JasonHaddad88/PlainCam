@@ -35,7 +35,7 @@ Open `http://<phone-ip>:8080` in any browser on the same network.
 | **Auto-recovery** | ffmpeg auto-restarts if it crashes |
 | **Watchdog mode** | `start.sh` auto-restarts the server on crash |
 | **WiFi watchdog** | Reconnects WiFi + supervises server/tunnel — built for power-cut locations |
-| **Web UI** | QR code, stream info, health/config endpoints |
+| **Web UI** | Stream, copyable URL, stall banner, health/config endpoints |
 | **Config file** | All settings in `config.ini`, CLI flags override |
 
 ## Requirements
@@ -88,6 +88,11 @@ python server.py
 
 ### Configuration file (`config.ini`)
 
+`config.ini` is **gitignored** — the repo ships `config.ini.example`, and
+`install.sh` / `start.sh` copy it over on first run. That keeps your auth
+password out of git. SMTP credentials aren't in this file at all; see
+[email notifications](#getting-notified-when-the-temp-tunnel-url-changes).
+
 All settings can be set in `config.ini`. CLI flags override config values.
 
 ```ini
@@ -102,30 +107,46 @@ resolution = 1920x1080
 [auth]
 enabled = false
 username = admin
-password = plaincam
+password =              ; no default — server refuses to start with auth on and this empty
 
 [motion]
 enabled = false
 threshold = 25
 cooldown = 5
+interval = 2.0          ; seconds between comparisons; each spawns an ffmpeg
 capture_dir = /sdcard/DCIM/PlainCam/motion
 
 [recording]
 enabled = false
-mode = motion
+mode = motion           ; continuous | motion (motion needs [motion] enabled)
 segment_duration = 300
 output_dir = /sdcard/DCIM/PlainCam/recordings
+max_segments = 0        ; 0 = keep everything; else prune oldest
+motion_idle_stop = 30   ; stop recording after this long without motion
 
 [audio]
 enabled = false
 bitrate = 128k
+
+[talk]
+enabled = false         ; push-to-talk; keep off unless [auth] is on
+
+[tunnel]
+mode = auto             ; auto | permanent | temp | none
+
+[health]
+battery_threshold = 15
+storage_threshold_mb = 500
+storage_path = /sdcard/DCIM/PlainCam
 ```
+
+See [`config.ini.example`](config.ini.example) for the annotated version.
 
 ### Endpoints
 
 | Endpoint | Description |
 |---|---|
-| `/` | HTML viewer with QR code, stream info, navigation |
+| `/` | HTML viewer with stream, copyable URL, navigation |
 | `/stream` | MJPEG stream (embed in apps, img tags) |
 | `/snapshot` | Single JPEG frame |
 | `/health` | JSON status (mode, FPS, frames, motion count, uptime) |
@@ -157,7 +178,13 @@ through the phone's speaker via `termux-media-player` (installed as part of
 `termux-api`). Good for telling the cat to get off the counter; not a live
 call — each press is a short one-way voice clip, not continuous duplex audio.
 
-No setup needed beyond `termux-api` being installed (already required by
+**Off by default** — set `[talk] enabled = true` in `config.ini` to show the
+button. It's opt-in because anyone who can open the URL can play audio in your
+home through the phone's speaker; enable `[auth]` alongside it unless the URL
+itself is your only secret. The server prints a warning if you turn talk on
+without auth.
+
+Beyond that, no setup needed past `termux-api` (already required by
 `install.sh`). If the button says the mic isn't supported, your browser or
 connection doesn't allow microphone access — mic access requires HTTPS (or
 `localhost`), so this works over a tunnel URL or `http://localhost:8080` on
@@ -182,8 +209,8 @@ Checked automatically every 15 minutes by `wifi-watchdog.sh`, or on demand:
 python healthcheck.py
 ```
 
-Requires `[notify] enabled = true` (see setup below) — the checks always run
-and print locally, but only email if notifications are configured.
+Requires email to be set up (`python notify.py setup`, see below) — the checks
+always run and print locally, but only email if notifications are configured.
 
 ## Remote Access (Internet)
 
@@ -228,12 +255,18 @@ python notify.py setup   # interactive: SMTP user/app-password/recipient
 python notify.py test    # send yourself a test email
 ```
 
-Off by default (`[notify] enabled = false` in `config.ini`). For Gmail,
-enable 2-Step Verification and create an
+Off by default. For Gmail, enable 2-Step Verification and create an
 [App Password](https://myaccount.google.com/apppasswords) — regular account
-passwords won't work over SMTP. The app password is stored in `config.ini`;
-if you'd rather not have it in a tracked file, leave it blank during setup
-and export `PLAINCAM_SMTP_PASSWORD` instead (e.g. from the boot script).
+passwords won't work over SMTP.
+
+**Where the password lives:** `~/.config/plaincam/notify.ini` (mode 600),
+*outside* the repo — never in `config.ini`, which is git-tracked history
+waiting to happen. To avoid storing it at all, leave it blank during setup and
+export `PLAINCAM_SMTP_PASSWORD` instead (e.g. from the boot script).
+
+If you set this up before v2.1, run `python notify.py migrate` (or just
+`install.sh`) to move the old `[notify]` block out of `config.ini`. If that
+file was ever pushed, **rotate the app password** — git history keeps it.
 
 ## Unattended Operation / Power-Cut Recovery
 
@@ -244,7 +277,11 @@ instead of running `server.py`/`tunnel.py` directly. It's a supervisor that:
   important because after a power cut the phone and router may both be
   rebooting, and the router is often slower to come back up.
 - Continuously checks connectivity and force-reconnects (WiFi radio off/on,
-  which triggers Android to rejoin the saved network) if the connection drops.
+  which triggers Android to rejoin the saved network) if the WiFi link drops.
+  It distinguishes *WiFi down* from *internet down*: if the phone is still
+  associated but the ISP is out, it leaves the radio alone (cycling it would
+  needlessly kill LAN access too) and only tries a reconnect after a long
+  outage.
 - Grabs a `termux-wake-lock` so Android's Doze/battery-saver doesn't kill the
   WiFi radio or suspend the process in the background.
 - Starts a tunnel automatically per `[tunnel] mode` in `config.ini`: `auto`
@@ -253,6 +290,10 @@ instead of running `server.py`/`tunnel.py` directly. It's a supervisor that:
 - Keeps `server.py` and the tunnel running — restarting either if it dies
   (which, for a temp tunnel, means a new URL — emailed to you if notifications
   are configured).
+- **Verifies frames are actually flowing**, not just that the process is
+  alive. It polls `/health`; if the camera stalls (ffmpeg wedged, camera
+  handle lost) the stream would otherwise keep serving one frozen frame
+  forever, so the server gets restarted.
 
 ```bash
 bash wifi-watchdog.sh                       # defaults
@@ -291,6 +332,10 @@ You can do this by hand instead of via the menu if you prefer — same script, s
 ## Motion Detection
 
 When enabled (`--motion` or `config.ini`), the server compares consecutive frames using ffmpeg's PSNR filter. When PSNR drops below the threshold (default 25), a snapshot is saved to the capture directory.
+
+Each comparison spawns an ffmpeg process, so `interval` (default **2.0s**)
+directly controls battery drain and heat on a phone that holds a wake lock
+around the clock. Lower it only if you genuinely need sub-2s detection.
 
 ```
 motion.enabled = true    # Enable
@@ -357,4 +402,4 @@ while true; do python server.py; sleep 3; done
 | `wifi-watchdog.sh` | WiFi reconnect + process supervisor for unattended/power-cut resilience |
 | `start.sh` | Interactive launcher with watchdog |
 | `install.sh` | Termux dependency installer |
-| `config.ini` | All settings |
+| `config.ini.example` | Template for `config.ini` (which is gitignored) |

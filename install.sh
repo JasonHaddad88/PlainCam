@@ -21,13 +21,13 @@ if [ ! -d "/data/data/com.termux" ] && [ ! -f "$PREFIX/bin/pkg" ]; then
     exit 1
 fi
 
-echo -e "${GREEN}[1/5]${NC} Updating package lists..."
+echo -e "${GREEN}[1/6]${NC} Updating package lists..."
 pkg update -y
 
-echo -e "${GREEN}[2/5]${NC} Installing core dependencies..."
+echo -e "${GREEN}[2/6]${NC} Installing core dependencies..."
 pkg install -y python termux-api openssh ffmpeg
 
-echo -e "${GREEN}[3/5]${NC} Installing cloudflared..."
+echo -e "${GREEN}[3/6]${NC} Installing cloudflared..."
 if ! command -v cloudflared &>/dev/null; then
     if pkg install -y cloudflared 2>/dev/null; then
         echo -e "${GREEN}  ✓${NC} cloudflared installed from repo"
@@ -50,7 +50,7 @@ else
     echo -e "${GREEN}  ✓${NC} cloudflared already installed"
 fi
 
-echo -e "${GREEN}[4/5]${NC} Checking camera support..."
+echo -e "${GREEN}[4/6]${NC} Checking camera support..."
 if command -v ffmpeg &>/dev/null && ffmpeg -hide_banner -devices 2>/dev/null | grep -q android_camera; then
     echo -e "${GREEN}  ✓${NC} ffmpeg android_camera available (video mode)"
 elif command -v termux-camera-photo &>/dev/null; then
@@ -61,8 +61,20 @@ else
     echo "      Or try reinstalling ffmpeg: pkg reinstall ffmpeg"
 fi
 
-echo -e "${GREEN}[5/5]${NC} Granting storage permission..."
+echo -e "${GREEN}[5/6]${NC} Granting storage permission..."
 termux-setup-storage 2>/dev/null || true
+
+echo -e "${GREEN}[6/6]${NC} Preparing config..."
+DIR="$(cd "$(dirname "$0")" && pwd)"
+if [ -f "$DIR/config.ini" ]; then
+    echo -e "${GREEN}  ✓${NC} config.ini already exists (left untouched)"
+elif [ -f "$DIR/config.ini.example" ]; then
+    cp "$DIR/config.ini.example" "$DIR/config.ini"
+    echo -e "${GREEN}  ✓${NC} Created config.ini from config.ini.example"
+else
+    echo -e "${YELLOW}  ⚠${NC} No config.ini.example found — server will use built-in defaults"
+fi
+python3 "$DIR/notify.py" migrate 2>/dev/null || true
 
 echo ""
 echo -e "${GREEN}  ✓${NC} Setup complete!"

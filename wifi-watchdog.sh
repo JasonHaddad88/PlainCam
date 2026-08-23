@@ -23,9 +23,12 @@ TUNNEL_CONFIG="$HOME/.config/plaincam/tunnel.json"
 
 CHECK_INTERVAL=15       # seconds between connectivity/process checks
 WIFI_SETTLE_WAIT=8      # seconds to wait after re-enabling the WiFi radio
-STALL_TOGGLE_AFTER=2    # consecutive failed checks before toggling WiFi
+STALL_TOGGLE_AFTER=2    # consecutive WiFi failures before toggling the radio
+INTERNET_TOLERANCE=20   # internet-only failures tolerated before touching WiFi
 BOOT_TOGGLE_EVERY=60    # seconds between WiFi toggles while waiting at boot
 HEALTH_CHECK_INTERVAL=900  # seconds between battery/storage checks (15 min)
+STREAM_GRACE=60         # seconds after a server start before trusting /health
+STREAM_FAILS_BEFORE_RESTART=2  # consecutive stale /health reads -> restart
 
 SERVER_PID=""
 TUNNEL_PID=""
@@ -69,6 +72,41 @@ network_up() {
     wifi_associated && internet_reachable
 }
 
+# Is the camera actually producing frames? A live process proves nothing —
+# ffmpeg can die and leave the last frame served forever.
+stream_healthy() {
+    local port="$1"
+    python3 - "$port" "$DIR/config.ini" <<'PY' 2>/dev/null
+import base64, configparser, json, sys, urllib.error, urllib.request
+
+port, config_path = sys.argv[1], sys.argv[2]
+req = urllib.request.Request(f'http://127.0.0.1:{port}/health')
+
+cfg = configparser.ConfigParser()
+try:
+    cfg.read(config_path)
+    if cfg.getboolean('auth', 'enabled', fallback=False):
+        user = cfg.get('auth', 'username', fallback='')
+        pw = cfg.get('auth', 'password', fallback='')
+        tok = base64.b64encode(f'{user}:{pw}'.encode()).decode()
+        req.add_header('Authorization', f'Basic {tok}')
+except Exception:
+    pass
+
+try:
+    with urllib.request.urlopen(req, timeout=8) as r:
+        h = json.load(r)
+except urllib.error.HTTPError:
+    # Responding with an HTTP error still means it is serving. Restarting on
+    # a credentials mismatch would loop forever, which is worse than missing
+    # a stall, so treat it as healthy.
+    sys.exit(0)
+except Exception:
+    sys.exit(1)          # not serving at all
+sys.exit(1 if h.get('stale', True) else 0)
+PY
+}
+
 toggle_wifi() {
     if ! have_termux_api; then
         log "Termux:API not available — cannot toggle WiFi radio. Install termux-api (pkg install termux-api) and grant the Termux:API app."
@@ -103,7 +141,17 @@ start_server() {
     log "Starting server.py ${SERVER_ARGS[*]}"
     nohup python server.py "${SERVER_ARGS[@]}" >> "$DIR/server.log" 2>&1 &
     SERVER_PID=$!
+    SERVER_STARTED_AT=$(date +%s)
+    STREAM_FAILS=0
     disown
+}
+
+restart_server() {
+    log "Restarting server.py: $1"
+    alive "$SERVER_PID" && kill "$SERVER_PID" 2>/dev/null
+    sleep 3
+    alive "$SERVER_PID" && kill -9 "$SERVER_PID" 2>/dev/null
+    start_server
 }
 
 get_port() {
@@ -198,8 +246,10 @@ wait_for_network
 start_server
 start_tunnel
 
-fail_count=0
+wifi_fails=0
+net_fails=0
 last_health_check=0
+PORT=$(get_port)
 while true; do
     sleep "$CHECK_INTERVAL"
 
@@ -209,22 +259,49 @@ while true; do
         last_health_check=$now
     fi
 
-    if network_up; then
-        fail_count=0
-    else
-        fail_count=$((fail_count + 1))
-        log "Connectivity check failed ($fail_count consecutive)."
-        if [ "$fail_count" -ge "$STALL_TOGGLE_AFTER" ]; then
+    # WiFi and internet are separate problems. Cycling the radio because the
+    # ISP is down would pointlessly kill LAN access too.
+    if ! wifi_associated; then
+        wifi_fails=$((wifi_fails + 1))
+        net_fails=0
+        log "WiFi not associated ($wifi_fails consecutive)."
+        if [ "$wifi_fails" -ge "$STALL_TOGGLE_AFTER" ]; then
             toggle_wifi
-            fail_count=0
+            wifi_fails=0
             wait_for_network
         fi
+    elif ! internet_reachable; then
+        wifi_fails=0
+        net_fails=$((net_fails + 1))
+        if [ "$net_fails" -eq 1 ] || [ $((net_fails % 20)) -eq 0 ]; then
+            log "WiFi is associated but the internet is unreachable ($net_fails checks). Not touching the radio; LAN access still works."
+        fi
+        if [ "$net_fails" -ge "$INTERNET_TOLERANCE" ]; then
+            log "Internet still down after $net_fails checks — trying a WiFi reconnect anyway."
+            toggle_wifi
+            net_fails=0
+        fi
+    else
+        wifi_fails=0
+        net_fails=0
     fi
 
     if ! alive "$SERVER_PID"; then
         log "server.py is not running — restarting."
         start_server
+    elif [ $((now - SERVER_STARTED_AT)) -ge "$STREAM_GRACE" ]; then
+        # The process being up is not evidence the camera works.
+        if stream_healthy "$PORT"; then
+            STREAM_FAILS=0
+        else
+            STREAM_FAILS=$((STREAM_FAILS + 1))
+            log "Stream is stalled or unreachable ($STREAM_FAILS consecutive)."
+            if [ "$STREAM_FAILS" -ge "$STREAM_FAILS_BEFORE_RESTART" ]; then
+                restart_server "no fresh frames from the camera"
+            fi
+        fi
     fi
+
     if [ "$TUNNEL_MODE" != "none" ] && ! alive "$TUNNEL_PID"; then
         log "tunnel.py is not running — restarting."
         start_tunnel

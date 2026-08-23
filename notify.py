@@ -1,35 +1,87 @@
 #!/usr/bin/env python3
 """
-PlainCam - Email notifications (e.g. new temp-tunnel URL after a reboot)
+PlainCam - Email notifications (temp-tunnel URL changes, battery, storage)
 
-Off by default. Reads SMTP settings from config.ini [notify]. The SMTP
-password can also be supplied via the PLAINCAM_SMTP_PASSWORD env var instead
-of being stored in config.ini.
+Off by default.
+
+Settings live in ~/.config/plaincam/notify.ini, NOT in the repo's config.ini.
+That file is git-tracked, so an SMTP app password written there would be
+published on the next `git push`. The private file is created with 0600
+permissions. PLAINCAM_SMTP_PASSWORD overrides the stored password.
 """
 
 import os, sys, smtplib, configparser
-from email.mime.text import MIMEText
+from email.message import EmailMessage
 from pathlib import Path
 
-HERE = Path(__file__).parent
-CONFIG_PATH = HERE / 'config.ini'
+CONFIG_DIR = Path.home() / '.config' / 'plaincam'
+NOTIFY_CONFIG = CONFIG_DIR / 'notify.ini'
+LEGACY_CONFIG = Path(__file__).parent / 'config.ini'
+
+DEFAULTS = {
+    'enabled': 'false',
+    'smtp_host': 'smtp.gmail.com',
+    'smtp_port': '587',
+    'smtp_user': '',
+    'smtp_password': '',
+    'to_addr': '',
+}
 
 
 def load_notify_config():
     cfg = configparser.ConfigParser()
-    cfg.read_dict({
-        'notify': {
-            'enabled': 'false',
-            'smtp_host': 'smtp.gmail.com',
-            'smtp_port': '587',
-            'smtp_user': '',
-            'smtp_password': '',
-            'to_addr': '',
-        }
-    })
-    if CONFIG_PATH.exists():
-        cfg.read(CONFIG_PATH)
+    cfg.read_dict({'notify': DEFAULTS})
+    if NOTIFY_CONFIG.exists():
+        cfg.read(NOTIFY_CONFIG)
     return cfg['notify']
+
+
+def _migrate_from_config_ini():
+    """Move any [notify] block out of the tracked config.ini into the private
+    file, so an already-saved password stops being a push away from public."""
+    if not LEGACY_CONFIG.exists():
+        return False
+    legacy = configparser.ConfigParser()
+    try:
+        legacy.read(LEGACY_CONFIG)
+    except configparser.Error:
+        return False
+    if not legacy.has_section('notify'):
+        return False
+
+    old = dict(legacy['notify'])
+    had_secret = bool(old.get('smtp_password'))
+    if any(old.get(k) for k in ('smtp_user', 'smtp_password', 'to_addr')) or \
+            old.get('enabled', 'false').lower() == 'true':
+        cfg = configparser.ConfigParser()
+        cfg.read_dict({'notify': DEFAULTS})
+        if NOTIFY_CONFIG.exists():
+            cfg.read(NOTIFY_CONFIG)
+        for key, value in old.items():
+            if value:
+                cfg['notify'][key] = value
+        _write_private(cfg)
+        print(f'  [notify] Migrated settings from config.ini -> {NOTIFY_CONFIG}')
+
+    # Strip the section from the tracked file either way.
+    legacy.remove_section('notify')
+    with open(LEGACY_CONFIG, 'w') as f:
+        legacy.write(f)
+    if had_secret:
+        print('  [!] An SMTP password was found in config.ini and has been moved.')
+        print('      If config.ini was ever committed or pushed, rotate that')
+        print('      app password now — git history still contains it.')
+    return True
+
+
+def _write_private(cfg):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    with open(NOTIFY_CONFIG, 'w') as f:
+        cfg.write(f)
+    try:
+        os.chmod(NOTIFY_CONFIG, 0o600)
+    except OSError:
+        pass
 
 
 def send_email(subject, body):
@@ -45,19 +97,20 @@ def send_email(subject, body):
     port = n.getint('smtp_port', fallback=587)
 
     if not (user and password and to_addr):
-        print('  [notify] Email enabled but smtp_user/smtp_password/to_addr missing — skipping.')
+        print('  [notify] Enabled but smtp_user/password/to_addr missing — skipping.')
         return False
 
-    msg = MIMEText(body)
+    msg = EmailMessage()
     msg['Subject'] = subject
     msg['From'] = user
     msg['To'] = to_addr
+    msg.set_content(body)
 
     try:
         with smtplib.SMTP(host, port, timeout=15) as s:
             s.starttls()
             s.login(user, password)
-            s.sendmail(user, [to_addr], msg.as_string())
+            s.send_message(msg)
         print(f'  [notify] Email sent to {to_addr}: {subject}')
         return True
     except Exception as e:
@@ -70,44 +123,41 @@ def setup_wizard():
     print('  (For Gmail: enable 2-Step Verification, then create an App')
     print('   Password at https://myaccount.google.com/apppasswords)')
     print('')
+    _migrate_from_config_ini()
+
     user = input('  SMTP username (your email address): ').strip()
     to_addr = input(f'  Send notifications to [{user}]: ').strip() or user
-    password = input('  App password (leave blank to set PLAINCAM_SMTP_PASSWORD env var instead): ').strip()
+    host = input('  SMTP host [smtp.gmail.com]: ').strip() or 'smtp.gmail.com'
+    port = input('  SMTP port [587]: ').strip() or '587'
+    password = input('  App password (blank = use PLAINCAM_SMTP_PASSWORD env var): ').strip()
 
     cfg = configparser.ConfigParser()
-    if CONFIG_PATH.exists():
-        cfg.read(CONFIG_PATH)
-    if not cfg.has_section('notify'):
-        cfg.add_section('notify')
-    cfg['notify']['enabled'] = 'true'
-    cfg['notify']['smtp_host'] = 'smtp.gmail.com'
-    cfg['notify']['smtp_port'] = '587'
-    cfg['notify']['smtp_user'] = user
-    cfg['notify']['to_addr'] = to_addr
+    cfg.read_dict({'notify': DEFAULTS})
+    if NOTIFY_CONFIG.exists():
+        cfg.read(NOTIFY_CONFIG)
+    cfg['notify'].update({
+        'enabled': 'true',
+        'smtp_host': host,
+        'smtp_port': port,
+        'smtp_user': user,
+        'to_addr': to_addr,
+        'smtp_password': password,
+    })
+    _write_private(cfg)
 
-    if password:
-        cfg['notify']['smtp_password'] = password
-        print('')
-        print('  [!] App password will be stored in plaintext in config.ini.')
-        print('      Keep this repo private. To avoid that, clear smtp_password')
-        print('      in config.ini and instead set:')
-        print('        export PLAINCAM_SMTP_PASSWORD="your-app-password"')
-    else:
-        cfg['notify']['smtp_password'] = ''
-        print('')
-        print('  [*] No password saved. Set PLAINCAM_SMTP_PASSWORD before the')
-        print('      watchdog starts, e.g. in ~/.bashrc or the boot script.')
-
-    with open(CONFIG_PATH, 'w') as f:
-        cfg.write(f)
-    print(f'  Saved to {CONFIG_PATH}')
+    print('')
+    print(f'  Saved to {NOTIFY_CONFIG} (mode 600, outside the git repo).')
+    if not password:
+        print('  No password stored. Export it before the watchdog starts:')
+        print('    export PLAINCAM_SMTP_PASSWORD="your-app-password"')
 
 
 def main():
     if len(sys.argv) < 2:
         print('  Usage:')
-        print('    python notify.py setup   Interactive SMTP setup wizard')
-        print('    python notify.py test    Send a test email')
+        print('    python notify.py setup     Interactive SMTP setup wizard')
+        print('    python notify.py test      Send a test email')
+        print('    python notify.py migrate   Move [notify] out of config.ini')
         sys.exit(1)
 
     cmd = sys.argv[1]
@@ -115,8 +165,11 @@ def main():
         setup_wizard()
     elif cmd == 'test':
         ok = send_email('PlainCam test notification',
-                         'If you got this, PlainCam email notifications are working.')
+                        'If you got this, PlainCam email notifications are working.')
         sys.exit(0 if ok else 1)
+    elif cmd == 'migrate':
+        if not _migrate_from_config_ini():
+            print('  Nothing to migrate.')
     else:
         print(f'  Unknown command: {cmd}')
         sys.exit(1)
